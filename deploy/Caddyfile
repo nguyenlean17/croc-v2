@@ -1,0 +1,13 @@
+# Production Caddyfile for croc-v2 Relay (automatic Let's Encrypt TLS 1.3 + HTTP/2).
+relay1.example.com {
+    # Upgrade WebSocket on secret path to local croc-v2 relay
+    handle /ws-croc-v2 {
+        reverse_proxy 127.0.0.1:9101
+    }
+
+    # Serve a real static website to everyone else
+    handle {
+        root * /var/www/html
+        file_server
+    }
+}
