@@ -1,6 +1,6 @@
 # Binaries
-croc-v2
-croc-v2.exe
+/croc-v2
+/croc-v2.exe
 *.exe
 *.out
 *.test
