@@ -1,32 +1,34 @@
 # croc-v2
 
-Công cụ truyền tệp ngang hàng mã hóa đầu-cuối (E2EE) thuần Go (0 thư viện ngoài), nâng cấp từ `schollz/croc` với hai năng lực cốt lõi: **Truyền nhóm 1-to-N P2P Swarming** và **Chuyển mạch tự động Đa Relay chịu lỗi**.
+Công cụ dòng lệnh giúp gửi tệp mã hóa đầu-cuối (E2EE) qua mạng Internet, viết bằng Go thuần (không dùng thư viện bên thứ ba), phát triển dựa trên ý tưởng của `schollz/croc`.
 
 ---
 
-## Điểm cải tiến nổi bật so với `croc` gốc
+## Làm được gì hơn `croc` gốc?
 
-1. **Truyền nhóm 1-to-N có P2P Swarming (`pkg/swarm`) — Giảm tải băng thông người gửi từ $O(N)$ xuống $O(1)$**
-   - `croc` gốc chỉ hỗ trợ truyền **1-1**: gửi tệp 100 MB cho 5 người phải phát 500 MB (5 lần).
-   - Với `croc-v2 send --peers 5`, người gửi chỉ cần 1 lệnh và 1 mã phòng duy nhất. Mỗi máy nhận tự xác thực với người gửi qua **RFC 9382 SPAKE2 (P-256) + FIPS 203 ML-KEM-768** để nhận khóa nhóm **AES-256-GCM** (sinh ngẫu nhiên trong RAM) cùng cây băm **SHA-256 Merkle Tree** của từng khối dữ liệu.
-   - Các máy nhận tự động **chia sẻ chéo (cross-seed)** các khối đã xác thực trực tiếp với nhau qua P2P TCP theo chiến lược ưu tiên khối hiếm (*Rarest-First / P2P-First*). Băng thông người gửi giảm từ $N\times$ xuống chỉ còn **~1× kích thước tệp** (đẩy ~75–80% lưu lượng sang P2P giữa các máy nhận).
-   - Mọi khối nhận từ P2P đều được đối chiếu mã băm SHA-256 với cây Merkle của người gửi — một máy nhận bị chiếm quyền không thể đầu độc dữ liệu của máy khác.
+1. **Gửi 1 tệp cho nhiều người cùng lúc (1-to-N)**
+   - `croc` gốc chỉ gửi 1-1: muốn gửi tệp 10 MB cho 5 người thì máy gửi phải phát đi 50 MB (5 lần).
+   - `croc-v2` cho phép nhiều người cùng nhận bằng **1 mã phòng duy nhất**. Tệp được chia thành từng mảnh 256 KB; ai tải xong mảnh nào sẽ **tự chia sẻ trực tiếp cho những người còn lại** trong nhóm (P2P).
+   - Thực tế chạy thử với 5 người nhận (tệp 10 MB, tổng giao 50 MB): máy gửi chỉ cần tải lên **11.75 MB**, còn **38.25 MB (~76.5%)** do các máy nhận tự chuyền tay nhau.
+   - Mỗi mảnh đều có mã kiểm tra SHA-256 riêng do người gửi ký nhận, nên một máy nhận bị lỗi hoặc cố tình gửi dữ liệu giả sẽ bị loại bỏ ngay.
 
-2. **Chuyển mạch tự động Đa Relay & Gửi bù khối chậm (`pkg/transfer`)**
-   - Ở chế độ 1-1 (`--peers 1`), hệ thống mở song song $M \ge 2$ kết nối WebSocket tới nhiều Relay độc lập, đo RTT và tốc độ nhận ACK thực tế ở đầu cuối.
-   - Nếu một Relay bị giết giữa chừng (`SIGKILL`) hoặc rơi vào hố đen (`iptables DROP`), các khối đang bay tự động được gửi bù (hedging) sang Relay khỏe mà **không ngắt phiên**, không cần chạy tay lại.
+2. **Tự đổi máy chủ trung gian khi gặp sự cố (Chế độ 1-1 đa Relay)**
+   - Thay vì phụ thuộc 1 Relay duy nhất, `croc-v2` kết nối song song tới 2–3 Relay cùng lúc.
+   - Nếu Relay #1 bị tắt đột ngột hoặc mất mạng giữa chừng, các mảnh đang gửi dở tự động chuyển sang Relay #2/#3 — quá trình truyền vẫn chạy tiếp tới 100% mà không cần thao tác lại.
 
-3. **Mã tách biệt `RoomID`–`Passphrase`, Resume RAM cố định & Triển khai sau NGINX/Caddy thật (`deploy/`)**
-   - Mã phòng có dạng `<roomID>-<word1>-<word2>-<word3>`: Relay chỉ thấy `roomID` công khai, hoàn toàn không có thông tin để dò từ điển ngoại tuyến.
-   - Ghi trực tiếp xuống `.crocpart` bằng `WriteAt` (RAM cố định kể cả tệp lớn), lưu bitset `.crocresume` để tự nối tiếp khi ngắt mạng, lọc tên tệp an toàn cho Windows/Linux (`../`, `CON`, `NUL`, `:`...).
-   - Đặt Relay sau **NGINX** ([deploy/nginx.conf](deploy/nginx.conf)) hoặc **Caddy** ([deploy/Caddyfile](deploy/Caddyfile)) thật trên cổng `443` (TLS 1.3 + HTTP/2 + website tĩnh thật chống dò quét chủ động).
+3. **Đi qua cổng web 443 thông thường**
+   - Máy chủ Relay dùng WebSocket và được thiết kế để đặt sau **NGINX** hoặc **Caddy** thật trên cổng `443` (xem thư mục `deploy/`).
+   - Mạng công ty/trường học chỉ mở cổng HTTPS `443` vẫn truyền được bình thường; truy cập trực tiếp bằng trình duyệt vào địa chỉ Relay chỉ thấy một trang web tĩnh bình thường.
+
+4. **An toàn mật khẩu & Tiếp tục khi rớt mạng (Resume)**
+   - Mã phòng có dạng `<mã-phòng>-<3-từ-bí-mật>`: Relay chỉ thấy phần `<mã-phòng>` để ghép cặp, không bao giờ biết mật khẩu hay nội dung tệp.
+   - Dữ liệu được ghi thẳng xuống ổ cứng (`.crocpart`) nên không tốn RAM khi truyền tệp lớn, kèm tệp `.crocresume` để nối tiếp nếu rớt mạng toàn bộ, và kiểm tra lại SHA-256 trước khi lưu tệp hoàn chỉnh.
 
 ---
 
-## Bắt đầu nhanh (Quick Start)
+## Cài đặt & Chạy thử
 
-### Yêu cầu
-- Go **1.25+** (khuyến nghị **Go 1.27.5** — tích hợp sẵn `crypto/mlkem`, `crypto/hkdf`, `crypto/pbkdf2`, không cần tải thư viện ngoài).
+Yêu cầu **Go 1.25+** (khuyến nghị Go 1.27.5). Không cần tải thêm gói ngoài.
 
 ```bash
 git clone https://github.com/nguyenlean17/croc-v2.git
@@ -35,51 +37,75 @@ go build -o croc-v2.exe ./cmd/croc-v2   # Windows
 # go build -o croc-v2 ./cmd/croc-v2     # Linux / macOS
 ```
 
-### 1. Chạy Demo trực tiếp 1-to-5 P2P Swarming (1 lệnh)
+### Chạy thử ngay bằng 1 lệnh (không cần tự mở Relay)
+
+**1. Demo gửi nhóm 1-to-5 (tệp 10 MB, tự đo lượng dữ liệu P2P):**
 ```bash
 .\croc-v2.exe demo-swarm --peers 5 --size-mb 10
 ```
-Tự khởi chạy Relay, 1 người gửi và **5 máy nhận** cùng tải tệp 10 MiB (tổng giao 50 MiB), so sánh trực tiếp dung lượng người gửi phải upload so với `croc` 1-1 và tỷ lệ chia sẻ chéo P2P.
 
-### 2. Chạy Demo trực tiếp 3-Relay Failover khi giết Relay giữa chừng (1 lệnh)
+**2. Demo 1-to-1 đa Relay (tự giết Relay #1 giữa chừng để kiểm tra chuyển mạch):**
 ```bash
 .\croc-v2.exe demo --size-mb 10
 ```
 
-### 3. Chạy truyền nhóm 1-to-N thủ công giữa nhiều máy / cửa sổ Terminal
+### Chạy thực tế giữa nhiều cửa sổ / nhiều máy
+
+**Gửi nhóm 1-to-N:**
 ```bash
-# Terminal 1: Chạy Relay
+# Máy chủ Relay
 .\croc-v2.exe relay --listen 127.0.0.1:9101
 
-# Terminal 2: Người gửi phát cho 3 máy nhận
+# Máy gửi (cho 3 người nhận)
 .\croc-v2.exe send --peers 3 --relays ws://127.0.0.1:9101/ws .\tailieu.zip
-# In ra mã phòng, ví dụ: k7m2p9-amber-falcon-quartz
+# Hệ thống in ra mã, ví dụ: k7m2p9-amber-falcon-quartz
 
-# Terminal 3, 4, 5: Các máy nhận tham gia cùng lúc bằng 1 mã
-.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\peer1 k7m2p9-amber-falcon-quartz
-.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\peer2 k7m2p9-amber-falcon-quartz
-.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\peer3 k7m2p9-amber-falcon-quartz
+# 3 máy nhận (chạy cùng lúc với mã trên)
+.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\may1 k7m2p9-amber-falcon-quartz
+.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\may2 k7m2p9-amber-falcon-quartz
+.\croc-v2.exe receive --swarm --relays ws://127.0.0.1:9101/ws --out .\may3 k7m2p9-amber-falcon-quartz
 ```
 
-### 4. Chạy bộ kiểm thử tự động
+**Gửi 1-to-1 qua 3 Relay song song:**
+```bash
+# Mở 3 Relay ở 3 cửa sổ (cổng 9101, 9102, 9103)
+.\croc-v2.exe relay --listen 127.0.0.1:9101
+.\croc-v2.exe relay --listen 127.0.0.1:9102
+.\croc-v2.exe relay --listen 127.0.0.1:9103
+
+# Máy gửi (mặc định tự nối 3 cổng trên, hoặc cấu hình qua biến CROC_RELAYS)
+.\croc-v2.exe send .\tailieu.zip
+
+# Máy nhận
+.\croc-v2.exe receive --out .\downloads <mã-nhận-được>
+```
+
+### Chạy kiểm thử tự động
 ```bash
 go test -v -cover ./...
 ```
 
 ---
 
-## Cấu trúc dự án
+## Cấu trúc mã nguồn
 
 ```text
 croc-v2/
-├── cmd/croc-v2/main.go       # CLI: send, receive, relay, demo, demo-swarm, version
+├── cmd/croc-v2/main.go   # Chương trình dòng lệnh (send, receive, relay, demo, demo-swarm)
 ├── pkg/
-│   ├── crypto/               # Mã phòng, RFC 9382 SPAKE2 + ML-KEM-768, AES-256-GCM, Merkle Tree
-│   ├── ws/                   # WebSocket RFC 6455 ghi đồng bộ bằng mutex (thuần Go stdlib)
-│   ├── relay/                # Máy chủ Relay hỗ trợ cả 1-to-1 và định tuyến nhóm 1-to-N
-│   ├── transfer/             # Truyền 1-to-1 đa Relay, hedging failover, Resume (.crocpart/.crocresume)
-│   └── swarm/                # Truyền nhóm 1-to-N Group E2EE + P2P TCP Cross-Seeding
+│   ├── crypto/           # Tạo mã phòng, thỏa thuận khóa từ mật khẩu, mã hóa tệp, băm kiểm tra mảnh
+│   ├── ws/               # Kết nối WebSocket thuần Go chuẩn
+│   ├── relay/            # Máy chủ trung gian ghép cặp 1-1 và định tuyến phòng nhóm 1-to-N
+│   ├── transfer/         # Truyền 1-1 qua nhiều Relay, tự chuyển mạch khi Relay lỗi, hỗ trợ Resume
+│   └── swarm/            # Truyền nhóm 1-to-N và chia sẻ chéo trực tiếp giữa các máy nhận
 └── deploy/
-    ├── nginx.conf            # Cấu hình NGINX thật (TLS 1.3 + HTTP/2 + WebSocket)
-    └── Caddyfile             # Cấu hình Caddy thật (tự động Let's Encrypt)
+    ├── nginx.conf        # Cấu hình mẫu chạy sau NGINX cổng 443
+    └── Caddyfile         # Cấu hình mẫu chạy sau Caddy (tự động HTTPS)
 ```
+
+---
+
+## Ghi chú kỹ thuật (cho báo cáo / kiểm tra mật mã)
+- **Thỏa thuận khóa:** SPAKE2 trên P-256 (RFC 9382, tối đa 4 lần đoán sai trực tuyến) kết hợp tùy chọn khóa hậu lượng tử ML-KEM-768 (FIPS 203, bật mặc định qua `--pq=true`, có thể thêm `--psk`).
+- **Mã hóa dữ liệu:** AES-256-GCM với nonce tách biệt theo chiều truyền và từng máy trong nhóm.
+- **Toàn vẹn dữ liệu:** SHA-256 cho từng mảnh 256 KB (gộp cây Merkle trong chế độ nhóm) và kiểm tra lại SHA-256 toàn tệp trước khi hoàn tất.
