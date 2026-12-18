@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,12 +15,13 @@ import (
 
 // Config tunes Relay server memory and room limits.
 type Config struct {
-	WSPath           string        // WebSocket endpoint path (default "/ws")
-	MaxRooms         int           // Max concurrent rooms (default 2048)
-	MaxPeerQueueMsgs int           // Max queued messages per peer (default 256)
-	MaxPeerQueueBytes int64        // Max queued bytes per peer (default 16 MiB)
-	WriteTimeout     time.Duration // Per-frame write deadline (default 15s)
-	RoomIdleTTL      time.Duration // Cleanup empty rooms after TTL (default 2m)
+	WSPath            string        // WebSocket endpoint path (default "/ws")
+	MaxRooms          int           // Max concurrent rooms (default 2048)
+	MaxPeersPerRoom   int           // Max peers per room in 1-to-N swarm mode (default 64)
+	MaxPeerQueueMsgs  int           // Max queued messages per peer (default 256)
+	MaxPeerQueueBytes int64         // Max queued bytes per peer (default 16 MiB)
+	WriteTimeout      time.Duration // Per-frame write deadline (default 15s)
+	RoomIdleTTL       time.Duration // Cleanup empty rooms after TTL (default 2m)
 }
 
 func (c *Config) normalize() {
@@ -30,6 +33,9 @@ func (c *Config) normalize() {
 	}
 	if c.MaxRooms <= 0 {
 		c.MaxRooms = 2048
+	}
+	if c.MaxPeersPerRoom <= 0 {
+		c.MaxPeersPerRoom = 64
 	}
 	if c.MaxPeerQueueMsgs <= 0 {
 		c.MaxPeerQueueMsgs = 256
@@ -47,6 +53,7 @@ func (c *Config) normalize() {
 
 type peer struct {
 	id          uint64
+	peerID      uint64 // Non-zero in 1-to-N routed swarm mode; 0 in legacy 1-to-1 mode
 	role        string // "sender" or "receiver"
 	conn        *ws.Conn
 	sendCh      chan []byte
@@ -66,18 +73,22 @@ type room struct {
 	mu      sync.Mutex
 	sender  *peer
 	recv    *peer
-	backlog [][]byte // Bounded buffer for handshake packets sent before peer joins
+	backlog [][]byte // Bounded buffer for 1-to-1 handshake packets sent before peer joins
+
+	// Multi-peer 1-to-N swarm routing table (keyed by peerID > 0)
+	peers map[uint64]*peer
 }
 
-// Server is a lightweight, zero-knowledge WebSocket relay that pairs senders and
-// receivers by public RoomID. Designed to sit behind a real NGINX or Caddy proxy.
+// Server is a lightweight, zero-knowledge WebSocket relay that supports both
+// 1-to-1 pairing (legacy mode) and 1-to-N routed rooms (swarm mode via ?peer=<id>).
+// Designed to sit behind a real NGINX or Caddy reverse proxy.
 type Server struct {
-	cfg      Config
-	mu       sync.Mutex
-	rooms    map[string]*room
-	nextID   atomic.Uint64
-	closed   atomic.Bool
-	closeCh  chan struct{}
+	cfg       Config
+	mu        sync.Mutex
+	rooms     map[string]*room
+	nextID    atomic.Uint64
+	closed    atomic.Bool
+	closeCh   chan struct{}
 	closeOnce sync.Once
 }
 
@@ -123,6 +134,10 @@ func (s *Server) Close() error {
 			if rm.recv != nil {
 				rm.recv.close()
 			}
+			for _, p := range rm.peers {
+				p.close()
+			}
+			rm.peers = nil
 			rm.mu.Unlock()
 		}
 	})
@@ -154,6 +169,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var peerID uint64
+	if rawPeer := strings.TrimSpace(r.URL.Query().Get("peer")); rawPeer != "" {
+		parsed, err := strconv.ParseUint(rawPeer, 10, 64)
+		if err != nil || parsed == 0 {
+			http.Error(w, "invalid peer id", http.StatusBadRequest)
+			return
+		}
+		peerID = parsed
+	}
+
 	conn, err := ws.Upgrade(w, r, ws.DefaultMaxMessageBytes)
 	if err != nil {
 		return
@@ -161,6 +186,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	p := &peer{
 		id:     s.nextID.Add(1),
+		peerID: peerID,
 		role:   role,
 		conn:   conn,
 		sendCh: make(chan []byte, s.cfg.MaxPeerQueueMsgs),
@@ -199,7 +225,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
-		s.forward(rm, p, msg)
+		if p.peerID > 0 {
+			s.forwardRouted(rm, p, msg)
+		} else {
+			s.forward(rm, p, msg)
+		}
 	}
 
 	p.close()
@@ -222,16 +252,27 @@ func (s *Server) attachPeer(roomID string, p *peer) (*room, error) {
 	rm.mu.Lock()
 	var oldPeer *peer
 	var pending [][]byte
-	if p.role == "sender" {
-		oldPeer = rm.sender
-		rm.sender = p
+	if p.peerID > 0 {
+		if rm.peers == nil {
+			rm.peers = make(map[uint64]*peer)
+		}
+		if _, exists := rm.peers[p.peerID]; !exists && len(rm.peers) >= s.cfg.MaxPeersPerRoom {
+			rm.mu.Unlock()
+			return nil, fmt.Errorf("room peer limit reached")
+		}
+		oldPeer = rm.peers[p.peerID]
+		rm.peers[p.peerID] = p
 	} else {
-		oldPeer = rm.recv
-		rm.recv = p
-		// Deliver any buffered handshake frames from sender.
-		if len(rm.backlog) > 0 {
-			pending = rm.backlog
-			rm.backlog = nil
+		if p.role == "sender" {
+			oldPeer = rm.sender
+			rm.sender = p
+		} else {
+			oldPeer = rm.recv
+			rm.recv = p
+			if len(rm.backlog) > 0 {
+				pending = rm.backlog
+				rm.backlog = nil
+			}
 		}
 	}
 	rm.mu.Unlock()
@@ -247,20 +288,26 @@ func (s *Server) attachPeer(roomID string, p *peer) (*room, error) {
 
 func (s *Server) detachPeer(roomID string, rm *room, p *peer) {
 	rm.mu.Lock()
-	if p.role == "sender" && rm.sender == p {
-		rm.sender = nil
+	if p.peerID > 0 {
+		if cur, ok := rm.peers[p.peerID]; ok && cur == p {
+			delete(rm.peers, p.peerID)
+		}
+	} else {
+		if p.role == "sender" && rm.sender == p {
+			rm.sender = nil
+		}
+		if p.role == "receiver" && rm.recv == p {
+			rm.recv = nil
+		}
 	}
-	if p.role == "receiver" && rm.recv == p {
-		rm.recv = nil
-	}
-	empty := rm.sender == nil && rm.recv == nil
+	empty := rm.sender == nil && rm.recv == nil && len(rm.peers) == 0
 	rm.mu.Unlock()
 
 	if empty {
 		s.mu.Lock()
 		if cur, ok := s.rooms[roomID]; ok && cur == rm {
 			rm.mu.Lock()
-			if rm.sender == nil && rm.recv == nil {
+			if rm.sender == nil && rm.recv == nil && len(rm.peers) == 0 {
 				delete(s.rooms, roomID)
 			}
 			rm.mu.Unlock()
@@ -287,6 +334,41 @@ func (s *Server) forward(rm *room, from *peer, msg []byte) {
 	}
 }
 
+// forwardRouted implements 1-to-N zero-knowledge room routing.
+// Incoming wire format: [dstPeerID(8B) || payload].
+// Outgoing wire format: [srcPeerID(8B) || payload] (srcPeerID is stamped by the
+// relay from the connection's own identity to prevent spoofing).
+// dstPeerID == 0 broadcasts to all other peers in the room.
+func (s *Server) forwardRouted(rm *room, from *peer, msg []byte) {
+	if len(msg) < 8 {
+		return
+	}
+	dstPeerID := binary.BigEndian.Uint64(msg[:8])
+	out := make([]byte, len(msg))
+	binary.BigEndian.PutUint64(out[:8], from.peerID)
+	copy(out[8:], msg[8:])
+
+	rm.mu.Lock()
+	if dstPeerID == 0 {
+		targets := make([]*peer, 0, len(rm.peers))
+		for pid, p := range rm.peers {
+			if pid != from.peerID {
+				targets = append(targets, p)
+			}
+		}
+		rm.mu.Unlock()
+		for _, t := range targets {
+			s.enqueue(t, out)
+		}
+		return
+	}
+	target := rm.peers[dstPeerID]
+	rm.mu.Unlock()
+	if target != nil {
+		s.enqueue(target, out)
+	}
+}
+
 func (s *Server) enqueue(target *peer, msg []byte) {
 	n := int64(len(msg))
 	if target.queuedBytes.Load()+n > s.cfg.MaxPeerQueueBytes {
@@ -298,7 +380,6 @@ func (s *Server) enqueue(target *peer, msg []byte) {
 	case <-target.doneCh:
 		target.queuedBytes.Add(-n)
 	default:
-		// Queue full: drop frame rather than blocking the sender's read loop.
 		target.queuedBytes.Add(-n)
 	}
 }

@@ -18,11 +18,12 @@ import (
 
 	"github.com/nguyenlean17/croc-v2/pkg/crypto"
 	"github.com/nguyenlean17/croc-v2/pkg/relay"
+	"github.com/nguyenlean17/croc-v2/pkg/swarm"
 	"github.com/nguyenlean17/croc-v2/pkg/transfer"
 )
 
 const (
-	Version       = "0.1.0"
+	Version       = "0.2.0"
 	defaultRelays = "ws://127.0.0.1:9101/ws,ws://127.0.0.1:9102/ws,ws://127.0.0.1:9103/ws"
 )
 
@@ -47,8 +48,10 @@ func run(args []string) error {
 		return runRelay(args[1:])
 	case "demo":
 		return runDemo(args[1:])
+	case "demo-swarm":
+		return runDemoSwarm(args[1:])
 	case "version":
-		fmt.Printf("croc-v2 v%s (SPAKE2-P256 + ML-KEM-768 + Multi-Relay WebSocket Failover)\n", Version)
+		fmt.Printf("croc-v2 v%s (1-to-N P2P Swarming + Multi-Relay Failover + SPAKE2-P256 + ML-KEM-768)\n", Version)
 		return nil
 	default:
 		printUsage()
@@ -57,12 +60,13 @@ func run(args []string) error {
 }
 
 func printUsage() {
-	fmt.Println("croc-v2 — Resilient Multi-Relay E2EE File Transfer")
+	fmt.Println("croc-v2 — 1-to-N P2P Swarming & Multi-Relay E2EE File Transfer")
 	fmt.Println("\nUsage:")
-	fmt.Println("  croc-v2 send [flags] <file>       Send a file across multiple relays")
-	fmt.Println("  croc-v2 receive [flags] <code>    Receive a file (with automatic resume)")
-	fmt.Println("  croc-v2 relay [flags]             Run a lightweight WebSocket relay (put behind NGINX/Caddy)")
-	fmt.Println("  croc-v2 demo [--size-mb 10]       Run self-contained 3-relay mid-transfer kill failover demo")
+	fmt.Println("  croc-v2 send [--peers N] [flags] <file>        Send file (N=1: multi-relay 1-to-1; N>1: 1-to-N P2P swarm)")
+	fmt.Println("  croc-v2 receive [--swarm] [flags] <code>       Receive file (use --swarm when joining a 1-to-N room)")
+	fmt.Println("  croc-v2 relay [flags]                          Run a lightweight WebSocket relay (put behind NGINX/Caddy)")
+	fmt.Println("  croc-v2 demo [--size-mb 10]                    Run 3-relay mid-transfer crash failover demo")
+	fmt.Println("  croc-v2 demo-swarm [--peers 5 --size-mb 10]    Run 1-to-N P2P cross-seeding swarm demo")
 	fmt.Println("  croc-v2 version")
 }
 
@@ -86,11 +90,13 @@ func runSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	relaysFlag := fs.String("relays", "", "Comma-separated relay ws:// or wss:// URLs (or CROC_RELAYS env)")
 	codeFlag := fs.String("code", "", "Optional custom code (<roomID>-<passphrase>); auto-generated if empty")
+	peersFlag := fs.Int("peers", 1, "Number of receivers (1 = multi-relay 1-to-1; >1 = 1-to-N P2P swarm)")
+	p2pListen := fs.String("p2p-listen", "127.0.0.1:0", "Local TCP listen addr for P2P seeding in swarm mode")
 	pqFlag := fs.Bool("pq", true, "Enable hybrid ML-KEM-768 post-quantum key exchange")
 	pskFlag := fs.String("psk", "", "Optional pre-shared key for active post-quantum authentication")
 	chunkKB := fs.Int("chunk-kb", 256, "Chunk size in KiB")
-	window := fs.Int("window", 16, "Sliding window size (in-flight chunks)")
-	timeout := fs.Duration("timeout", 60*time.Second, "Idle timeout")
+	window := fs.Int("window", 16, "Sliding window size (1-to-1 mode)")
+	timeout := fs.Duration("timeout", 90*time.Second, "Idle timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -110,12 +116,41 @@ func runSend(args []string) error {
 	}
 
 	relays := resolveRelays(*relaysFlag)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *peersFlag > 1 {
+		fmt.Printf("[+] 1-to-%d P2P Swarm Mode | Code: %s\n", *peersFlag, code.String())
+		fmt.Printf("[+] On all %d receivers run:\n    croc-v2 receive --swarm %s\n", *peersFlag, code.String())
+		res, err := swarm.SendSwarm(ctx, swarm.SendOptions{
+			FilePath:      fs.Arg(0),
+			RelayURLs:     relays,
+			Code:          code,
+			ExpectedPeers: *peersFlag,
+			ListenP2P:     *p2pListen,
+			EnablePQ:      *pqFlag,
+			PSK:           []byte(*pskFlag),
+			ChunkSize:     *chunkKB * 1024,
+			IdleTimeout:   *timeout,
+			OnPeerDone: func(doneCount, expected int, pd swarm.PeerDone) {
+				fmt.Printf("[+] Peer %d/%d finished (fromSender=%.2f MiB, fromP2P=%.2f MiB)\n",
+					doneCount, expected, float64(pd.FromSenderByte)/(1<<20), float64(pd.FromP2PBytes)/(1<<20))
+			},
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[+] Swarm Complete! Delivered %.2f MiB to %d peers in %v\n",
+			float64(res.TotalDeliveredB)/(1<<20), res.CompletedPeers, res.Elapsed.Round(time.Millisecond))
+		fmt.Printf("[+] Sender uploaded: %.2f MiB (%.2fx file size vs %.1fx in 1-to-1 croc) | P2P Offload: %.1f%%\n",
+			float64(res.SenderUploadedB)/(1<<20), res.UploadRatio, float64(res.CompletedPeers), res.P2POffloadPercent)
+		fmt.Printf("[+] Merkle Root: %s | SHA-256: %s\n", res.MerkleRoot[:16]+"...", res.FileSHA256[:16]+"...")
+		return nil
+	}
+
 	fmt.Printf("[+] Code: %s\n", code.String())
 	fmt.Printf("[+] On receiver run:\n    croc-v2 receive %s\n", code.String())
 	fmt.Printf("[*] Relays (%d): %s\n", len(relays), strings.Join(relays, ", "))
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	res, err := transfer.Send(ctx, transfer.SendOptions{
 		FilePath:    fs.Arg(0),
@@ -151,9 +186,11 @@ func runReceive(args []string) error {
 	relaysFlag := fs.String("relays", "", "Comma-separated relay ws:// or wss:// URLs (or CROC_RELAYS env)")
 	outDir := fs.String("out", ".", "Output directory")
 	overwrite := fs.Bool("overwrite", false, "Overwrite existing file")
+	swarmMode := fs.Bool("swarm", false, "Join a 1-to-N P2P swarm room")
+	p2pListen := fs.String("p2p-listen", "127.0.0.1:0", "Local TCP listen addr for P2P cross-seeding in swarm mode")
 	pqFlag := fs.Bool("pq", true, "Enable hybrid ML-KEM-768 post-quantum key exchange")
 	pskFlag := fs.String("psk", "", "Optional pre-shared key for active post-quantum authentication")
-	timeout := fs.Duration("timeout", 60*time.Second, "Idle timeout")
+	timeout := fs.Duration("timeout", 90*time.Second, "Idle timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -166,11 +203,37 @@ func runReceive(args []string) error {
 		return err
 	}
 	relays := resolveRelays(*relaysFlag)
-	fmt.Printf("[*] Joining room %s via %d relay(s)...\n", code.RoomID, len(relays))
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if *swarmMode {
+		fmt.Printf("[*] Joining 1-to-N P2P Swarm room %s...\n", code.RoomID)
+		res, err := swarm.ReceiveSwarm(ctx, swarm.ReceiveOptions{
+			RelayURLs:   relays,
+			Code:        code,
+			OutDir:      *outDir,
+			Overwrite:   *overwrite,
+			ListenP2P:   *p2pListen,
+			EnablePQ:    *pqFlag,
+			PSK:         []byte(*pskFlag),
+			IdleTimeout: *timeout,
+			OnProgress: func(got, total, p2pC, sendC uint32) {
+				pct := float64(got) * 100.0 / float64(total)
+				fmt.Printf("\r[*] Swarm download: %d/%d chunks (%.1f%%) | P2P=%d Sender=%d   ", got, total, pct, p2pC, sendC)
+			},
+		})
+		fmt.Println()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[+] Received %s (%d bytes) in %v | FromP2P=%.2f MiB | CrossSeededOut=%.2f MiB\n",
+			res.OutputPath, res.FileSize, res.Elapsed.Round(time.Millisecond),
+			float64(res.FromP2PBytes)/(1<<20), float64(res.CrossSeededOutB)/(1<<20))
+		fmt.Printf("[+] Merkle Root & SHA-256 verified: %s\n", res.FileSHA256)
+		return nil
+	}
+
+	fmt.Printf("[*] Joining room %s via %d relay(s)...\n", code.RoomID, len(relays))
 	res, err := transfer.Receive(ctx, transfer.ReceiveOptions{
 		RelayURLs:   relays,
 		Code:        code,
@@ -329,5 +392,99 @@ func runDemo(args []string) error {
 	fmt.Printf("    Size: %d MiB | Time: %v | Speed: %.2f Mbps | Hedged chunks: %d | PQ: %v\n",
 		*sizeMB, recvRes.Elapsed.Round(time.Millisecond), mbps, sendRes.HedgedChunks, recvRes.PQEnabled)
 	fmt.Printf("    SHA-256 Match: %v (%s)\n", sendRes.FileSHA256 == recvRes.FileSHA256, recvRes.FileSHA256[:16]+"...")
+	return nil
+}
+
+func runDemoSwarm(args []string) error {
+	fs := flag.NewFlagSet("demo-swarm", flag.ContinueOnError)
+	numPeers := fs.Int("peers", 5, "Number of simultaneous receivers")
+	sizeMB := fs.Int("size-mb", 10, "Demo payload size in MiB")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	fmt.Printf("=== croc-v2 Live 1-to-%d P2P Swarming Demo (%d MiB) ===\n", *numPeers, *sizeMB)
+	srv := relay.NewServer(relay.Config{WSPath: "/ws"})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	relayURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	tmpDir, err := os.MkdirTemp("", "croc-v2-swarm-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	srcPath := filepath.Join(tmpDir, fmt.Sprintf("swarm_%dMB.bin", *sizeMB))
+	payload := make([]byte, (*sizeMB)<<20)
+	if _, err := rand.Read(payload); err != nil {
+		return err
+	}
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		return err
+	}
+
+	code, err := crypto.GenerateCode()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[1] Room code: %s (SPAKE2-P256 + ML-KEM-768 + Group AES-256-GCM + Merkle Tree)\n", code.String())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var sendRes swarm.SendResult
+	var sendErr error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sendRes, sendErr = swarm.SendSwarm(ctx, swarm.SendOptions{
+			FilePath:      srcPath,
+			RelayURLs:     []string{relayURL},
+			Code:          code,
+			ExpectedPeers: *numPeers,
+			EnablePQ:      true,
+			ChunkSize:     256 * 1024,
+		})
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	recvErrs := make([]error, *numPeers)
+	recvRes := make([]swarm.ReceiveResult, *numPeers)
+	for i := 0; i < *numPeers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			outDir := filepath.Join(tmpDir, fmt.Sprintf("receiver_%d", idx+1))
+			recvRes[idx], recvErrs[idx] = swarm.ReceiveSwarm(ctx, swarm.ReceiveOptions{
+				RelayURLs: []string{relayURL},
+				Code:      code,
+				OutDir:    outDir,
+				EnablePQ:  true,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	if sendErr != nil {
+		return fmt.Errorf("SendSwarm failed: %w", sendErr)
+	}
+	for i, err := range recvErrs {
+		if err != nil {
+			return fmt.Errorf("receiver %d failed: %w", i+1, err)
+		}
+	}
+
+	aggMbps := float64(sendRes.TotalDeliveredB*8) / (sendRes.Elapsed.Seconds() * 1e6)
+	fmt.Printf("[2] SUCCESS! All %d/%d receivers verified Merkle Root & SHA-256 in %v (%.2f Mbps aggregate)\n",
+		sendRes.CompletedPeers, *numPeers, sendRes.Elapsed.Round(time.Millisecond), aggMbps)
+	fmt.Printf("    Total delivered to %d peers:  %.2f MiB\n", *numPeers, float64(sendRes.TotalDeliveredB)/(1<<20))
+	fmt.Printf("    Sender uploaded (croc-v2):   %.2f MiB (%.2fx file size)\n", float64(sendRes.SenderUploadedB)/(1<<20), sendRes.UploadRatio)
+	fmt.Printf("    Sender upload in 1-to-1 croc: %.2f MiB (%.1fx file size)\n", float64(sendRes.TotalDeliveredB)/(1<<20), float64(*numPeers))
+	fmt.Printf("    P2P cross-seeded by peers:   %.2f MiB (%.1f%% sender offload!)\n", float64(sendRes.P2PCrossSeededB)/(1<<20), sendRes.P2POffloadPercent)
 	return nil
 }
