@@ -16,11 +16,15 @@ Công cụ dòng lệnh giúp gửi tệp mã hóa đầu-cuối (E2EE) qua mạ
    - Thay vì phụ thuộc 1 Relay duy nhất, `croc-v2` kết nối song song tới 2–3 Relay cùng lúc.
    - Nếu Relay #1 bị tắt đột ngột hoặc mất mạng giữa chừng, các mảnh đang gửi dở tự động chuyển sang Relay #2/#3 — quá trình truyền vẫn chạy tiếp tới 100% mà không cần thao tác lại.
 
-3. **Đi qua cổng web 443 thông thường**
+3. **Đục lỗ NAT truyền thẳng P2P qua UDP (`pkg/nat`)**
+   - `croc` gốc chỉ truyền trực tiếp khi hai máy chung Wi-Fi/LAN; cứ ra ngoài Internet là 100% phải đi vòng qua Relay.
+   - `croc-v2` tích hợp sẵn **STUN (RFC 5389)** để tự tìm địa chỉ IP:port công khai và **đục lỗ UDP đồng thời có xác thực** để hai máy nối thẳng với nhau (0 byte đi qua Relay; nếu gặp Symmetric NAT khó thì tự rơi về Relay an toàn).
+
+4. **Đi qua cổng web 443 thông thường**
    - Máy chủ Relay dùng WebSocket và được thiết kế để đặt sau **NGINX** hoặc **Caddy** thật trên cổng `443` (xem thư mục `deploy/`).
    - Mạng công ty/trường học chỉ mở cổng HTTPS `443` vẫn truyền được bình thường; truy cập trực tiếp bằng trình duyệt vào địa chỉ Relay chỉ thấy một trang web tĩnh bình thường.
 
-4. **An toàn mật khẩu & Tiếp tục khi rớt mạng (Resume)**
+5. **An toàn mật khẩu & Tiếp tục khi rớt mạng (Resume)**
    - Mã phòng có dạng `<mã-phòng>-<3-từ-bí-mật>`: Relay chỉ thấy phần `<mã-phòng>` để ghép cặp, không bao giờ biết mật khẩu hay nội dung tệp.
    - Dữ liệu được ghi thẳng xuống ổ cứng (`.crocpart`) nên không tốn RAM khi truyền tệp lớn, kèm tệp `.crocresume` để nối tiếp nếu rớt mạng toàn bộ, và kiểm tra lại SHA-256 trước khi lưu tệp hoàn chỉnh.
 
@@ -47,6 +51,13 @@ go build -o croc-v2.exe ./cmd/croc-v2   # Windows
 **2. Demo 1-to-1 đa Relay (tự giết Relay #1 giữa chừng để kiểm tra chuyển mạch):**
 ```bash
 .\croc-v2.exe demo --size-mb 10
+```
+
+**3. Demo đục lỗ NAT qua STUN + truyền trực tiếp UDP mã hóa (0 byte qua Relay):**
+```bash
+.\croc-v2.exe demo-nat --size-mb 2
+# Hoặc kiểm tra IP:port NAT thật của máy bạn qua STUN công khai:
+.\croc-v2.exe stun
 ```
 
 ### Chạy thực tế giữa nhiều cửa sổ / nhiều máy
@@ -97,7 +108,8 @@ croc-v2/
 │   ├── ws/               # Kết nối WebSocket thuần Go chuẩn
 │   ├── relay/            # Máy chủ trung gian ghép cặp 1-1 và định tuyến phòng nhóm 1-to-N
 │   ├── transfer/         # Truyền 1-1 qua nhiều Relay, tự chuyển mạch khi Relay lỗi, hỗ trợ Resume
-│   └── swarm/            # Truyền nhóm 1-to-N và chia sẻ chéo trực tiếp giữa các máy nhận
+│   ├── swarm/            # Truyền nhóm 1-to-N và chia sẻ chéo trực tiếp giữa các máy nhận
+│   └── nat/              # Tìm địa chỉ NAT qua STUN, đục lỗ UDP đồng thời & truyền trực tiếp UDP mã hóa
 └── deploy/
     ├── nginx.conf        # Cấu hình mẫu chạy sau NGINX cổng 443
     └── Caddyfile         # Cấu hình mẫu chạy sau Caddy (tự động HTTPS)

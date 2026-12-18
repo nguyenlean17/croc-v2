@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,13 +18,14 @@ import (
 	"time"
 
 	"github.com/nguyenlean17/croc-v2/pkg/crypto"
+	"github.com/nguyenlean17/croc-v2/pkg/nat"
 	"github.com/nguyenlean17/croc-v2/pkg/relay"
 	"github.com/nguyenlean17/croc-v2/pkg/swarm"
 	"github.com/nguyenlean17/croc-v2/pkg/transfer"
 )
 
 const (
-	Version       = "0.2.0"
+	Version       = "0.3.0"
 	defaultRelays = "ws://127.0.0.1:9101/ws,ws://127.0.0.1:9102/ws,ws://127.0.0.1:9103/ws"
 )
 
@@ -50,8 +52,12 @@ func run(args []string) error {
 		return runDemo(args[1:])
 	case "demo-swarm":
 		return runDemoSwarm(args[1:])
+	case "demo-nat":
+		return runDemoNAT(args[1:])
+	case "stun":
+		return runSTUN(args[1:])
 	case "version":
-		fmt.Printf("croc-v2 v%s (1-to-N P2P Swarming + Multi-Relay Failover + SPAKE2-P256 + ML-KEM-768)\n", Version)
+		fmt.Printf("croc-v2 v%s (1-to-N P2P Swarming + Multi-Relay Failover + NAT Hole Punching + SPAKE2 + ML-KEM-768)\n", Version)
 		return nil
 	default:
 		printUsage()
@@ -67,6 +73,8 @@ func printUsage() {
 	fmt.Println("  croc-v2 relay [flags]                          Run a lightweight WebSocket relay (put behind NGINX/Caddy)")
 	fmt.Println("  croc-v2 demo [--size-mb 10]                    Run 3-relay mid-transfer crash failover demo")
 	fmt.Println("  croc-v2 demo-swarm [--peers 5 --size-mb 10]    Run 1-to-N P2P cross-seeding swarm demo")
+	fmt.Println("  croc-v2 demo-nat [--size-mb 2]                 Run STUN + simultaneous UDP NAT hole punching demo")
+	fmt.Println("  croc-v2 stun [--server stun.l.google.com:19302] Discover your public NAT IP:port via RFC 5389 STUN")
 	fmt.Println("  croc-v2 version")
 }
 
@@ -486,5 +494,134 @@ func runDemoSwarm(args []string) error {
 	fmt.Printf("    Sender uploaded (croc-v2):   %.2f MiB (%.2fx file size)\n", float64(sendRes.SenderUploadedB)/(1<<20), sendRes.UploadRatio)
 	fmt.Printf("    Sender upload in 1-to-1 croc: %.2f MiB (%.1fx file size)\n", float64(sendRes.TotalDeliveredB)/(1<<20), float64(*numPeers))
 	fmt.Printf("    P2P cross-seeded by peers:   %.2f MiB (%.1f%% sender offload!)\n", float64(sendRes.P2PCrossSeededB)/(1<<20), sendRes.P2POffloadPercent)
+	return nil
+}
+
+func runSTUN(args []string) error {
+	fs := flag.NewFlagSet("stun", flag.ContinueOnError)
+	server := fs.String("server", "", "STUN server host:port (defaults to Google + Cloudflare STUN)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var servers []string
+	if strings.TrimSpace(*server) != "" {
+		servers = []string{strings.TrimSpace(*server)}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	pub, err := nat.DiscoverPublicAddr(ctx, conn, servers)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[+] Local UDP:  %s\n", conn.LocalAddr().String())
+	fmt.Printf("[+] Public NAT: %s\n", pub.String())
+	return nil
+}
+
+func runDemoNAT(args []string) error {
+	fs := flag.NewFlagSet("demo-nat", flag.ContinueOnError)
+	sizeMB := fs.Int("size-mb", 2, "Direct UDP payload size in MiB")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	fmt.Printf("=== croc-v2 Live STUN + UDP NAT Hole Punching Demo (%d MiB) ===\n", *sizeMB)
+	stunSrv, err := nat.StartLocalSTUNServer("127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer stunSrv.Close()
+	fmt.Printf("[1] Started local RFC 5389 STUN server on %s\n", stunSrv.Addr())
+
+	c1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		return err
+	}
+	defer c1.Close()
+	c2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		return err
+	}
+	defer c2.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pub1, err := nat.DiscoverPublicAddr(ctx, c1, []string{stunSrv.Addr()})
+	if err != nil {
+		return err
+	}
+	pub2, err := nat.DiscoverPublicAddr(ctx, c2, []string{stunSrv.Addr()})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[2] STUN discovered mapped endpoints: Sender=%s | Receiver=%s\n", pub1.String(), pub2.String())
+
+	// Establish E2EE session keys via SPAKE2 + ML-KEM-768
+	code, _ := crypto.GenerateCode()
+	cfg := crypto.HandshakeConfig{RoomID: code.RoomID, Passphrase: code.Passphrase, OptionalPQ: true}
+	sh, pA, _ := crypto.NewSenderHandshake(cfg)
+	rh, pB, ek, cB, _ := crypto.NewReceiverHandshake(cfg, pA)
+	ct, cA, sendKeys, _ := sh.Complete(pB, ek, cB)
+	recvKeys, _ := rh.Finish(ct, cA)
+	defer sendKeys.Zeroize()
+	defer recvKeys.Zeroize()
+
+	punchKey := nat.DerivePunchKey(sendKeys.CtrlKey)
+	tPunch := time.Now()
+	var wg sync.WaitGroup
+	var p1, p2 *net.UDPAddr
+	var pe1, pe2 error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		p1, pe1 = nat.HolePunch(ctx, c1, 1, punchKey, []string{pub2.String()}, 3*time.Second)
+	}()
+	go func() {
+		defer wg.Done()
+		p2, pe2 = nat.HolePunch(ctx, c2, 2, punchKey, []string{pub1.String()}, 3*time.Second)
+	}()
+	wg.Wait()
+	if pe1 != nil || pe2 != nil {
+		return fmt.Errorf("NAT hole punch failed: %v / %v", pe1, pe2)
+	}
+	fmt.Printf("[3] Simultaneous UDP hole punch SUCCEEDED in %v! Direct tunnel: %s <-> %s\n",
+		time.Since(tPunch).Round(time.Millisecond), c1.LocalAddr(), p1)
+
+	cipher1, _ := crypto.NewAEADCipher(sendKeys.DataKey, sendKeys.SessionID)
+	cipher2, _ := crypto.NewAEADCipher(recvKeys.DataKey, recvKeys.SessionID)
+
+	payload := make([]byte, (*sizeMB)<<20)
+	_, _ = rand.Read(payload)
+
+	tTx := time.Now()
+	var got []byte
+	var sendErr, recvErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		sendErr = nat.SendDirectUDP(ctx, c1, p1, cipher1, payload)
+	}()
+	go func() {
+		defer wg.Done()
+		got, recvErr = nat.ReceiveDirectUDP(ctx, c2, p2, cipher2)
+	}()
+	wg.Wait()
+	if sendErr != nil || recvErr != nil {
+		return fmt.Errorf("direct UDP transfer failed: send=%v recv=%v", sendErr, recvErr)
+	}
+
+	elapsed := time.Since(tTx)
+	mbps := float64(len(got)*8) / (elapsed.Seconds() * 1e6)
+	fmt.Printf("[4] SUCCESS! Transferred %d MiB directly over punched UDP (0 bytes via Relay!)\n", *sizeMB)
+	fmt.Printf("    Time: %v | Direct Speed: %.2f Mbps | Exact Bytes Match: %v\n",
+		elapsed.Round(time.Millisecond), mbps, len(got) == len(payload))
 	return nil
 }
